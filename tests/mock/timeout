@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake timeout: drops the duration.
+shift; exec "$@"

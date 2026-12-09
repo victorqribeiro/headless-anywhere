@@ -1,0 +1,723 @@
+#!/bin/bash
+# wifi-join: move a headless Linux machine from its fallback network (usually a
+# phone hotspot) to another Wi-Fi network (hotel, cafe, airport...), log in to
+# the captive portal with a headless browser, watch the connection, and go back
+# to the fallback whenever something fails.
+#
+#   sudo wifi-join SSID [--room N] [--code X] [--name X] [--last-name X] [--email X]
+#        [--psk PASS | --psk -] [--test MIN] [--confirm-within MIN] [--allow-marketing]
+#        (MIN: whole minutes; --test 1-1440, --confirm-within 1-120)
+#   sudo wifi-join --fallback       # go back to the fallback network now (alias: --phone)
+#   wifi-join --status [RUN]        # current network, profiles, guard, a run's log
+#   wifi-join --check               # read-only health check, including a browser launch
+#   sudo wifi-join --confirm RUN    # "I reached the machine over SSH": keep a provisional join
+#   wifi-join --result RUN          # one line: joining, online, returning: ..., or ended: ...
+#   wifi-join --on-fallback         # exit 0 if the machine is on the fallback network
+#   sudo wifi-join --enforce [--dry-run]   # re-apply the autoconnect policy, or only list changes
+#
+# A join runs as a detached transient unit (wifi-join.service), so it survives
+# the SSH session dropping when the Wi-Fi switches. Nothing is enabled at boot:
+# after a reboot NetworkManager connects the fallback, the only Wi-Fi profile
+# allowed to autoconnect.
+#
+# Safety (a headless machine that loses its network is a lockout):
+#  - before leaving, the fallback must pass the same checks as --check, the
+#    autoconnect policy must be applied without errors, and the guard must run;
+#  - every run makes the fallback autoconnect (priority 100, unlimited retries)
+#    and turns autoconnect off on every other Wi-Fi profile;
+#  - any failure, or `systemctl stop wifi-join`, switches back to the fallback;
+#  - with --confirm-within MIN, the join is provisional: unless someone runs
+#    `sudo wifi-join --confirm RUN` (over SSH) within MIN minutes, it goes back;
+#  - an independent timer (wifi-join-guard.timer, every 2 min) switches back to
+#    the fallback if the machine is off it and offline, if a run is past its
+#    setup, confirmation or test deadline, or if the join worker died before
+#    settling, even if wifi-join itself hung or crashed; and it keeps retrying
+#    a return while another profile still holds the Wi-Fi interface.
+#
+# Configuration: /etc/headless-anywhere/config (see examples/config.example).
+set -u
+# nmcli output is parsed (running, unmanaged, yes...): untranslated, but UTF-8
+# so that SSIDs with accents are printed as they are.
+export LC_ALL=C.UTF-8; unset LANGUAGE
+
+CONFIG=${HA_CONFIG:-/etc/headless-anywhere/config}
+UNIT=wifi-join
+GUARD=wifi-join-guard
+ACT_WAIT=30          # seconds nmcli may wait for one activation
+GRACE=60             # seconds the guard leaves the worker to meet its own deadline
+SETUP_SEC=600        # from starting the worker to "online": joining + portal take about 6.5 min at most
+
+die() { echo "wifi-join: $*" >&2; exit 1; }
+log() { echo "$(date '+%F %T') $*"; }
+err() { log "$@" >&2; }   # errors on stderr: --enforce --dry-run's stdout is only the list of changes
+usage() { sed -n 7,16p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+# ---- configuration -----------------------------------------------------------
+[ -r "$CONFIG" ] || die "cannot read $CONFIG. Run install.sh, or copy examples/config.example there."
+# The file is sourced (as root), so only its owner may be able to change it.
+owner=$(stat -c %u "$CONFIG") || die "cannot stat $CONFIG"
+perms=$(stat -c %a "$CONFIG")
+if { [ "$owner" != 0 ] && [ "$owner" != "$(id -u)" ]; } || [ $(( 8#$perms & 8#022 )) != 0 ]; then
+  die "$CONFIG must be owned by root and not writable by group or others (now: uid $owner, mode $perms). Fix: sudo chown root: $CONFIG && sudo chmod 644 $CONFIG"
+fi
+FALLBACK="" WIFI_IFACE="" PORTAL_USER="" RUNS_DIR="" CHECK_URL="" CLONED_MAC="" BROWSER=""
+BROWSER_SANDBOX="" PORTAL_PROFILE="" STATE_DIR="" LIB_DIR="" LOG_DIR=""
+# shellcheck source=/dev/null
+. "$CONFIG"
+[ -n "$FALLBACK" ] || die "FALLBACK is not set in $CONFIG (the NetworkManager profile name of your hotspot)"
+[ -n "$PORTAL_USER" ] || die "PORTAL_USER is not set in $CONFIG (the unprivileged user that runs the browser)"
+CHECK_URL=${CHECK_URL:-http://connectivitycheck.gstatic.com/generate_204}
+CLONED_MAC=${CLONED_MAC:-permanent}
+BROWSER=${BROWSER:-chrome}
+BROWSER_SANDBOX=${BROWSER_SANDBOX:-yes}
+STATE_DIR=${STATE_DIR:-/run/headless-anywhere}
+LIB_DIR=${LIB_DIR:-/usr/local/lib/headless-anywhere}
+LOG_DIR=${LOG_DIR:-/var/log/headless-anywhere}
+PY=$LIB_DIR/venv/bin/python
+LOGIN=$LIB_DIR/portal_login.py
+USER_HOME=$(getent passwd "$PORTAL_USER" | cut -d: -f6)
+[ -n "$USER_HOME" ] || die "PORTAL_USER '$PORTAL_USER' does not exist"
+RUNS_DIR=${RUNS_DIR:-$USER_HOME/.local/state/headless-anywhere/runs}
+PORTAL_PROFILE=${PORTAL_PROFILE:-$USER_HOME/.config/headless-anywhere/portal.json}
+GUARD_STATE=$STATE_DIR/guard.fails
+
+if [ -z "$WIFI_IFACE" ]; then
+  # Wi-Fi devices NetworkManager actually manages
+  ifaces=$(nmcli -t -f DEVICE,TYPE,STATE dev 2>/dev/null | awk -F: '$2 == "wifi" && $3 != "unmanaged" {print $1}')
+  case $(printf '%s\n' "$ifaces" | grep -c .) in
+    1) WIFI_IFACE=$ifaces ;;
+    0) die "no Wi-Fi interface managed by NetworkManager (is it running? try: nmcli dev)" ;;
+    *) die "several Wi-Fi interfaces ($(echo "$ifaces" | tr '\n' ' ')); set WIFI_IFACE in $CONFIG" ;;
+  esac
+fi
+IFACE=$WIFI_IFACE
+
+# ---- NetworkManager helpers (profiles are handled by UUID) ---------------------
+tesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/:/\\:/g'; }      # nmcli terse-mode escaping
+uuids_named() { local u n l want; want=$(tesc "$1")            # UUIDs of profiles with this name
+  nmcli -t -f UUID,NAME con show | while IFS= read -r l; do u=${l%%:*}; n=${l#*:}; [ "$n" = "$want" ] && echo "$u"; done; }
+prop() { nmcli -g "$2" con show uuid "$1" 2>/dev/null; }
+same_text() { [ "$1" = "$2" ] || [ "$1" = "$(tesc "$2")" ]; }
+name_of() { prop "$1" connection.id; }
+current() { nmcli -g GENERAL.CON-UUID dev show "$IFACE" 2>/dev/null; }   # UUID active on the Wi-Fi; fails if NetworkManager can't say
+# Where the Wi-Fi is, to decide whether a return is complete: "fallback",
+# "free" (NetworkManager answered: disconnected), "held" (another profile) or
+# "unknown" (a query failed, or a state in between). Only the first two end a return.
+radio() {
+  local u st
+  u=$(nmcli -g GENERAL.CON-UUID dev show "$IFACE" 2>/dev/null) || { echo unknown; return; }
+  if [ "$u" = "$FB_UUID" ]; then echo fallback; return; fi
+  if [ -n "$u" ]; then echo held; return; fi
+  st=$(nmcli -g GENERAL.STATE dev show "$IFACE" 2>/dev/null) || { echo unknown; return; }
+  case $st in 30\ *|*"(disconnected)"*) echo free ;; *) echo unknown ;; esac
+}
+online() { [ "$(curl -s -m 8 --interface "$IFACE" -o /dev/null -w '%{http_code}' "$CHECK_URL")" = 204 ]; }
+shutting_down() { [ "$(systemctl is-system-running 2>/dev/null)" = stopping ]; }
+
+# ---- the fallback preflight: shared by --check, join and install.sh -----------
+# Fills PF (lines "ok|warn|error<TAB>message") and FB_UUID. Returns 1 on any error.
+PF=() FB_UUID=""
+pf() { PF+=("$1	$2"); }
+preflight() {
+  local st n u perm km pf_ a p r ifn bad=0
+  PF=() FB_UUID=""
+  if [ "$(nmcli -t -f RUNNING general 2>/dev/null)" != running ]; then pf error "NetworkManager is not running"; return 1; fi
+  pf ok "NetworkManager is running"
+  st=$(nmcli -g GENERAL.STATE dev show "$IFACE" 2>/dev/null)
+  case $st in
+    "") pf error "interface $IFACE does not exist (nmcli dev)"; bad=1 ;;
+    10\ *|*unmanaged*) pf error "interface $IFACE is not managed by NetworkManager (state: $st). On netplan systems set 'renderer: NetworkManager' (test with 'netplan try')"; bad=1 ;;
+    20\ *|*unavailable*) pf error "Wi-Fi on $IFACE is unavailable (state: $st; radio off? try: nmcli radio wifi on)"; bad=1 ;;
+    *) pf ok "interface $IFACE is managed by NetworkManager ($st)" ;;
+  esac
+  n=$(uuids_named "$FALLBACK")
+  case $(printf '%s\n' "$n" | grep -c .) in
+    0) pf error "no NetworkManager profile named '$FALLBACK' (list them: nmcli -f NAME,TYPE con show)"; return 1 ;;
+    1) u=$n ;;
+    *) pf error "several profiles are named '$FALLBACK' ($(echo "$n" | tr '\n' ' ')); rename or delete the extra ones"; return 1 ;;
+  esac
+  if [ "$(prop "$u" connection.type)" != 802-11-wireless ]; then pf error "'$FALLBACK' is not a Wi-Fi profile"; return 1; fi
+  pf ok "fallback profile '$FALLBACK' (SSID '$(prop "$u" 802-11-wireless.ssid)', UUID $u)"
+  ifn=$(prop "$u" connection.interface-name)
+  if [ -n "$ifn" ] && [ "$ifn" != "$IFACE" ]; then pf error "the fallback is bound to interface '$ifn', not $IFACE"; bad=1; fi
+  perm=$(prop "$u" connection.permissions)
+  if [ -n "$perm" ]; then
+    pf error "the fallback is restricted to '$perm': it only connects after that user logs in, so not at boot. Fix: sudo nmcli con modify uuid $u connection.permissions ''"; bad=1
+  else pf ok "the fallback is available system-wide (no user restriction)"; fi
+  km=$(prop "$u" 802-11-wireless-security.key-mgmt)
+  pf_=$(prop "$u" 802-11-wireless-security.psk-flags)
+  local fix="sudo nmcli con modify uuid $u 802-11-wireless-security.psk-flags 0 802-11-wireless-security.psk 'PASSWORD'"
+  case $km in
+    ""|none) pf ok "the fallback is an open network (no password)" ;;
+    wpa-psk|sae)
+      if [ "${pf_:-0}" != 0 ]; then
+        pf error "the fallback's password is not stored by NetworkManager (psk-flags=$pf_, e.g. a desktop keyring), so it cannot connect at boot. Fix: $fix"; bad=1
+      elif [ "$(id -u)" = 0 ]; then
+        # is a password actually saved? (read as root, never printed)
+        if [ -n "$(nmcli -s -g 802-11-wireless-security.psk con show uuid "$u" 2>/dev/null)" ]; then
+          pf ok "the fallback's password is saved system-wide (works at boot without a login)"
+        else pf error "the fallback has no saved password (psk-flags=0 but the password is empty). Fix: $fix"; bad=1; fi
+      else pf info "the fallback's password is meant to be stored system-wide; whether it is saved is checked only with sudo"; fi ;;
+    *) pf error "the fallback uses '$km' security; only open and WPA/WPA2/WPA3-Personal hotspots are supported"; bad=1 ;;
+  esac
+  a=$(prop "$u" connection.autoconnect); p=$(prop "$u" connection.autoconnect-priority); r=$(prop "$u" connection.autoconnect-retries)
+  if [ "$a" = yes ] && [ "$p" = 100 ] && [ "$r" = 0 ]; then pf ok "the fallback autoconnects (priority 100, unlimited retries)"
+  else pf warn "the fallback has autoconnect=$a priority=$p retries=$r; the next join or 'sudo wifi-join --enforce' fixes it"; fi
+  FB_UUID=$u
+  return $bad
+}
+preflight_or_die() {
+  local l
+  preflight && return 0
+  echo "wifi-join: the fallback network is not safe to rely on, so nothing was changed:" >&2
+  for l in "${PF[@]}"; do case $l in error*) echo "  - ${l#*	}" >&2 ;; esac; done
+  exit 1
+}
+
+# The fallback must stay the one Wi-Fi profile that autoconnects. Every read and
+# write is checked; returns 1 if any failed. With DRY=1 it changes nothing and
+# prints one line per change: "fallback<TAB>UUID<TAB>NAME" or "disable<TAB>UUID<TAB>NAME".
+DRY=0
+ensure_default() {
+  local a p r u t ac list failed=0
+  if ! { a=$(prop "$FB_UUID" connection.autoconnect) && p=$(prop "$FB_UUID" connection.autoconnect-priority) \
+         && r=$(prop "$FB_UUID" connection.autoconnect-retries); }; then
+    err "ERROR: could not read '$FALLBACK'"; return 1
+  fi
+  if [ "$a" != yes ] || [ "$p" != 100 ] || [ "$r" != 0 ]; then
+    if [ $DRY = 1 ]; then printf 'fallback\t%s\t%s\n' "$FB_UUID" "$FALLBACK"
+    else
+      log "restoring '$FALLBACK' as the default (was autoconnect=$a priority=$p retries=$r)"
+      nmcli con modify uuid "$FB_UUID" connection.autoconnect yes connection.autoconnect-priority 100 \
+        connection.autoconnect-retries 0 || { err "ERROR: could not update '$FALLBACK'"; failed=1; }
+    fi
+  fi
+  list=$(nmcli -g UUID,TYPE,AUTOCONNECT con show) || { err "ERROR: could not list the NetworkManager profiles"; return 1; }
+  while IFS=: read -r u t ac; do
+    if [ "$t" = 802-11-wireless ] && [ "$u" != "$FB_UUID" ] && [ "$ac" = yes ]; then
+      if [ $DRY = 1 ]; then printf 'disable\t%s\t%s\n' "$u" "$(name_of "$u")"; continue; fi
+      log "turning off autoconnect on '$(name_of "$u")'"
+      nmcli con modify uuid "$u" connection.autoconnect no || { err "ERROR: could not turn off autoconnect on '$(name_of "$u")'"; failed=1; }
+    fi
+  done <<<"$list"
+  return $failed
+}
+
+# Bounded: 4 attempts of at most $ACT_WAIT s to activate, 10 s to deactivate
+# and a 10 s pause: 200 s at most.
+to_fallback() {
+  local i cur
+  if shutting_down; then log "system is shutting down: not switching networks"; return 0; fi
+  for i in 1 2 3 4; do
+    nmcli -w $ACT_WAIT con up uuid "$FB_UUID" ifname "$IFACE" && return 0
+    shutting_down && { log "system is shutting down: not switching networks"; return 0; }
+    cur=$(current)
+    if [ -n "$cur" ] && [ "$cur" != "$FB_UUID" ]; then
+      # Free the radio: NetworkManager never autoconnects a device that is busy.
+      log "deactivating '$(name_of "$cur")' so NetworkManager can connect the fallback when it appears"
+      nmcli -w 10 con down uuid "$cur" || log "WARNING: could not deactivate '$(name_of "$cur")'"
+    fi
+    sleep 10
+  done
+  log "WARNING: could not bring up '$FALLBACK' (hotspot off or out of range?)."
+  log "NetworkManager connects it by itself as soon as it appears (unlimited retries)."
+  return 1
+}
+
+guard_running() { systemctl is-active -q $GUARD.timer; }
+start_guard() {
+  guard_running && return 0
+  systemctl reset-failed $GUARD.timer $GUARD.service 2>/dev/null
+  systemd-run --quiet --unit=$GUARD --on-active=6min --on-unit-active=2min --timer-property=AccuracySec=5s \
+    -E HA_CONFIG="$CONFIG" \
+    "$(readlink -f "$0")" --guard >/dev/null || return 1
+  guard_running
+}
+
+# Run names are date-time-ssid. A run's state file (readable by anyone, for
+# the laptop's polling) holds one line, through these phases:
+#   joining              the worker is switching and logging in (setup deadline)
+#   online               on the target with internet (confirmation/test deadlines)
+#   returning: REASON    going back, but another profile still holds the
+#                        interface; the guard retries at every check
+#   ended: RESULT        final
+# The log is root-only.
+valid_run() { case $1 in ""|*[!A-Za-z0-9_-]*) return 1 ;; esac; [ -e "$STATE_DIR/run-$1.state" ] || [ -d "$LOG_DIR/$1" ]; }
+run_state() { cat "$STATE_DIR/run-$1.state" 2>/dev/null || echo "ended: unknown (no state; rebooted since?)"; }
+publish() {     # run, status line: mode 644 whatever the umask, replaced atomically
+  local f=$STATE_DIR/run-$1.state
+  printf '%s\n' "$2" > "$f.new" && chmod 644 "$f.new" && mv "$f.new" "$f"
+}
+# Root-only record of a run, for the guard and --confirm: target UUID, the
+# requested minutes, and deadlines in epoch seconds (SETUP_BY before switching,
+# CONFIRM_BY and RETURN_BY once online). "$STATE_DIR/active" names the run of
+# the current worker.
+info_set() {    # run, then KEY=VALUE pairs; adds to the file atomically (the last value wins)
+  local f=$STATE_DIR/run-$1.info; shift
+  ( umask 077; { cat "$f" 2>/dev/null; printf '%s\n' "$@"; } > "$f.new" ) && mv "$f.new" "$f"
+}
+info_get() {    # run key
+  sed -n "s/^$2=//p" "$STATE_DIR/run-$1.info" 2>/dev/null | tail -1
+}
+# A provisional run is decided once, "kept" (confirmed) or "expired", by
+# creating a symlink: that is atomic, so --confirm, the worker and the guard
+# can't both win. Expiring is safe to repeat: an interrupted guard check is
+# finished by the next one.
+decide() { ln -s "$2" "$STATE_DIR/decision-$1" 2>/dev/null; }
+decision() { readlink "$STATE_DIR/decision-$1" 2>/dev/null; }
+active_run() { cat "$STATE_DIR/active" 2>/dev/null; }
+now() { date +%s; }
+# Settled: nothing left that must send it back (no pending confirmation, no test).
+settled() { [ -z "$(info_get "$1" TEST)" ] && { [ -z "$(info_get "$1" CONFIRM)" ] || [ "$(decision "$1")" = kept ]; }; }
+# A return is complete only when the Wi-Fi is on the fallback, or free so that
+# NetworkManager connects the fallback when it appears (a busy device is never
+# autoconnected). While another profile holds it, the run stays "returning".
+finish_return() {  # run, reason, suffix for the status; returns 1 while still returning
+  case $(radio) in
+    fallback) publish "$1" "ended: $2; back on the fallback$3" ;;
+    free) publish "$1" "ended: $2; fallback not reachable yet, NetworkManager connects it when it appears$3" ;;
+    held)
+      info_set "$1" "RETURN_REASON=$2"
+      publish "$1" "returning: $2; '$(name_of "$(current)")' still holds $IFACE, the guard keeps trying$3"; return 1 ;;
+    *)
+      info_set "$1" "RETURN_REASON=$2"
+      publish "$1" "returning: $2; the Wi-Fi state could not be read, the guard keeps trying$3"; return 1 ;;
+  esac
+}
+returning_runs() {  # runs whose return is not complete yet (normally none, at most one)
+  local f r
+  for f in "$STATE_DIR"/run-*.state; do
+    [ -e "$f" ] || continue
+    r=${f##*/run-}; r=${r%.state}
+    case $(run_state "$r") in returning:*) echo "$r" ;; esac
+  done
+}
+minutes() {     # option value max: whole minutes, decimal, 1..max
+  case $2 in ""|*[!0-9]*) echo "$1 needs a whole number of minutes, not '$2'" >&2; exit 2 ;; esac
+  local d=${2#"${2%%[!0]*}"}         # without leading zeros; bounded before arithmetic
+  [ ${#d} -le 5 ] && [ $(( 10#${d:-0} )) -ge 1 ] && [ $(( 10#${d:-0} )) -le "$3" ] \
+    || { echo "$1 must be between 1 and $3 minutes, not '$2'" >&2; exit 2; }
+  echo $(( 10#$d ))
+}
+
+ROOM="" CODE="" NAME="" LAST="" EMAIL="" PSK="" TEST="" CONFIRM="" ALLOW_MKT="" PSK_SET=0
+parse_opts() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --allow-marketing) ALLOW_MKT=1; shift; continue ;;
+      --room|--code|--name|--last-name|--email|--psk|--test|--confirm-within)
+        [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; } ;;
+      *) echo "unknown option $1" >&2; usage ;;
+    esac
+    case "$1" in
+      --room) ROOM=$2 ;; --code) CODE=$2 ;; --name) NAME=$2 ;; --last-name) LAST=$2 ;;
+      --email) EMAIL=$2 ;; --psk) PSK=$2; PSK_SET=1 ;; --test) TEST=$2 ;; --confirm-within) CONFIRM=$2 ;;
+    esac
+    shift 2
+  done
+  if [ -n "$TEST" ]; then TEST=$(minutes --test "$TEST" 1440) || exit 2; fi
+  if [ -n "$CONFIRM" ]; then CONFIRM=$(minutes --confirm-within "$CONFIRM" 120) || exit 2; fi
+}
+
+# ---- read-only commands ------------------------------------------------------
+cmd_status() {
+  local run=${1:-} cur fb
+  if [ -z "$run" ]; then
+    # shellcheck disable=SC2012  # run names are generated: date-time-ssid
+    run=$(ls -1 "$STATE_DIR" 2>/dev/null | sed -n 's/^run-\(.*\)\.state$/\1/p' | tail -1)
+    # shellcheck disable=SC2012
+    [ -n "$run" ] || run=$(ls -1 "$LOG_DIR" 2>/dev/null | tail -1)
+  else valid_run "$run" || die "no such run: $run"; fi
+  systemctl status $UNIT --no-pager 2>/dev/null | head -3
+  cur=$(current); fb=$(uuids_named "$FALLBACK" | head -1)
+  if [ -z "$cur" ]; then echo "interface $IFACE: not connected"
+  else echo "interface $IFACE: $(name_of "$cur")$([ "$cur" = "$fb" ] && echo " (the fallback)")"; fi
+  nmcli -t -f NAME,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY con show | grep 802-11-wireless
+  if guard_running; then echo "guard timer: active"; else echo "guard timer: not running"; fi
+  [ -n "$run" ] || return 0
+  echo "run $run: $(run_state "$run")"
+  echo "  screenshots: $RUNS_DIR/$run"
+  if [ -r "$LOG_DIR/$run/join.log" ]; then tail -n 15 "$LOG_DIR/$run/join.log"
+  else echo "  log: $LOG_DIR/$run/join.log (root only: sudo wifi-join --status)"; fi
+}
+
+cmd_check() {
+  local bad=0 l n smoke
+  echo "headless-anywhere check (read-only)"
+  echo "  config $CONFIG; Wi-Fi interface $IFACE"
+  preflight || bad=1
+  for l in "${PF[@]}"; do printf '  %-5s %s\n' "$(echo "${l%%	*}" | tr '[:lower:]' '[:upper:]')" "${l#*	}"; done
+  if [ -n "$FB_UUID" ]; then
+    if nmcli -t -f SSID dev wifi list ifname "$IFACE" --rescan no 2>/dev/null | grep -qxF -- "$(prop "$FB_UUID" 802-11-wireless.ssid)"; then
+      echo "  OK    the fallback network is in range now"
+    else echo "  WARN  the fallback network is not in NetworkManager's scan list (hotspot off or out of range? The list can also be stale)"; fi
+    n=$(nmcli -g UUID,TYPE,AUTOCONNECT con show | awk -F: -v f="$FB_UUID" '$2 == "802-11-wireless" && $3 == "yes" && $1 != f' | grep -c .)
+    if [ "$n" = 0 ]; then echo "  OK    no other Wi-Fi profile autoconnects"
+    else echo "  WARN  $n other Wi-Fi profile(s) autoconnect; the next join or 'sudo wifi-join --enforce' turns that off"; fi
+  fi
+  for c in curl systemd-run runuser flock; do
+    if command -v $c >/dev/null; then echo "  OK    $c found"; else echo "  ERROR $c not found"; bad=1; fi
+  done
+  if [ -r "$LOGIN" ]; then echo "  OK    portal script: $LOGIN"; else echo "  ERROR portal script missing: $LOGIN"; bad=1; fi
+  local as_portal=()
+  if [ "$(id -u)" = 0 ]; then as_portal=(runuser -u "$PORTAL_USER" --)
+  elif [ "$(id -un)" != "$PORTAL_USER" ]; then as_portal=(skip); fi
+  if [ -x "$PY" ] && "$PY" -c 'import playwright' 2>/dev/null; then
+    echo "  OK    Playwright venv: $LIB_DIR/venv"
+    # actually start the browser, as the portal user, with the configured options
+    if [ "${as_portal[*]}" = skip ]; then
+      echo "  info  browser start not tested (run 'sudo wifi-join --check' to test it as '$PORTAL_USER')"
+    elif smoke=$(cd / && HA_BROWSER="$BROWSER" HA_SANDBOX="$BROWSER_SANDBOX" PLAYWRIGHT_BROWSERS_PATH="$LIB_DIR/browsers" \
+         timeout 60 ${as_portal[@]+"${as_portal[@]}"} "$PY" "$LOGIN" --smoke 2>&1); then
+      echo "  OK    browser starts as '$PORTAL_USER' ($smoke; sandbox: $BROWSER_SANDBOX)"
+    else
+      echo "  ERROR the browser does not start as '$PORTAL_USER' (BROWSER=$BROWSER, sandbox: $BROWSER_SANDBOX):"
+      printf '%s\n' "$smoke" | tail -n 3 | sed 's/^/          /'; bad=1
+    fi
+  else echo "  ERROR Playwright venv missing or broken at $LIB_DIR/venv (run install.sh again)"; bad=1; fi
+  if [ -r "$PORTAL_PROFILE" ]; then echo "  OK    portal profile: $PORTAL_PROFILE"
+  else echo "  WARN  no portal profile at $PORTAL_PROFILE (only command-line values will be used)"; fi
+  if command -v tailscale >/dev/null; then echo "  OK    tailscale found (same address on every network)"
+  else echo "  WARN  tailscale not found: after a switch you can only reach the machine on the new network's LAN, if at all"; fi
+  if systemctl is-active -q ssh || systemctl is-active -q sshd; then echo "  OK    SSH server is running"; else echo "  WARN  no active ssh/sshd service found"; fi
+  if guard_running; then echo "  info  guard timer is active"; else echo "  info  guard timer is not running (it starts with the first join)"; fi
+  if [ $bad = 0 ]; then echo "  result: ready"; else echo "  result: NOT READY (fix the ERROR lines first)"; fi
+  return $bad
+}
+
+# ---- dispatch ----------------------------------------------------------------
+case "${1:-}" in
+  ""|-h|--help) usage ;;
+  --status) cmd_status "${2:-}"; exit 0 ;;
+  --check) cmd_check; exit $? ;;
+  --on-fallback)
+    preflight >/dev/null 2>&1; [ -n "$FB_UUID" ] && [ "$(current)" = "$FB_UUID" ]; exit $? ;;
+  --result)
+    # exit 0 online, 3 ended, 4 in progress (joining or returning), 1 unknown run
+    valid_run "${2:-}" || die "unknown run '${2:-}'"
+    st=$(run_state "$2"); echo "$st"
+    case $st in online) exit 0 ;; joining|returning:*) exit 4 ;; *) exit 3 ;; esac ;;
+esac
+[ "$(id -u)" = 0 ] || die "run with sudo"
+{ install -d -m 755 "$STATE_DIR" && install -d -m 700 "$LOG_DIR"; } || die "cannot create $STATE_DIR or $LOG_DIR"
+
+case "$1" in
+  --confirm)
+    # Run over SSH, with sudo: proves the machine is reachable and manageable.
+    # Only the current, live, pending run, on its own network, before its deadline.
+    run=${2:-}
+    valid_run "$run" || die "usage: sudo wifi-join --confirm RUN (the run name wifi-join printed)"
+    exec 9>"$STATE_DIR/lock"; flock -w 30 9 || die "another wifi-join command is still running; try again"
+    no() { echo "not confirmed: $*"; exit 3; }
+    st=$(run_state "$run")
+    case $st in joining) echo "not online yet: $run"; exit 4 ;; online) ;; *) no "run $run $st" ;; esac
+    [ "$(active_run)" = "$run" ] || no "$run is not the current run"
+    systemctl is-active -q $UNIT || no "the worker of $run is not running"
+    [ -n "$(info_get "$run" CONFIRM)" ] || no "$run is not provisional"
+    [ "$(current)" = "$(info_get "$run" T)" ] || no "the Wi-Fi is not on the network of $run"
+    case $(decision "$run") in kept) echo "already confirmed: $run"; exit 0 ;; expired) no "$run has expired" ;; esac
+    by=$(info_get "$run" CONFIRM_BY)
+    [ -n "$by" ] && [ "$(now)" -lt "$by" ] || no "the confirmation deadline of $run has passed"
+    decide "$run" kept || { [ "$(decision "$run")" = kept ] || no "$run has expired"; }
+    echo "confirmed: $run"; exit 0 ;;
+  --fallback|--phone)
+    trap '' HUP PIPE      # the switch may cut the SSH session running this: finish anyway
+    exec 9>"$STATE_DIR/lock"; flock -w 120 9 || die "another wifi-join command is still running"
+    preflight_or_die
+    pol=0; ensure_default || pol=1
+    systemctl stop $UNIT 2>/dev/null           # its cleanup switches back
+    [ "$(current)" = "$FB_UUID" ] || to_fallback
+    [ "$(current)" = "$FB_UUID" ] || exit 1
+    for run in $(returning_runs); do finish_return "$run" "$(info_get "$run" RETURN_REASON)" " (wifi-join --fallback)"; done
+    if [ $pol = 1 ]; then
+      echo "wifi-join: on the fallback, but the autoconnect policy could not be fully restored (see above): a reboot may not come back on it" >&2
+      exit 5
+    fi
+    exit 0 ;;
+  --enforce)
+    preflight_or_die
+    [ "${2:-}" = --dry-run ] && DRY=1
+    ensure_default; exit $? ;;
+  --guard)
+    # run by wifi-join-guard.timer every 2 minutes; skips a round while a
+    # wifi-join command is busy (it holds the lock for seconds, or up to ~3 min
+    # for --fallback)
+    exec 9>"$STATE_DIR/lock"; flock -n 9 || exit 0
+    preflight >/dev/null 2>&1
+    [ -n "$FB_UUID" ] || { log "guard: fallback profile '$FALLBACK' unusable; nothing to switch to"; exit 1; }
+    ensure_default || log "guard: ERROR: the autoconnect policy could not be fully restored"
+    guard_return() {  # run, reason, [retry]; one bounded attempt (to_fallback: 200 s at most)
+      log "guard: $2; going back to '$FALLBACK'"
+      [ "${3:-}" = retry ] || systemctl stop $UNIT 2>/dev/null
+      [ "$(current)" = "$FB_UUID" ] || to_fallback
+      finish_return "$1" "$2" " (guard)" || log "guard: the return of $1 is not complete ($(radio)); trying again at the next check"
+      rm -f "$GUARD_STATE"
+    }
+    # A return that could not finish stays the guard's job until the Wi-Fi is
+    # on the fallback or free, whichever run is current, unless a running join
+    # worker has taken it over (its own exit returns to the fallback).
+    for run in $(returning_runs); do
+      if systemctl is-active -q $UNIT; then log "guard: a join is running; it takes over the return of $run"; break; fi
+      log "guard: run $run is still returning; trying again"
+      guard_return "$run" "$(info_get "$run" RETURN_REASON)" retry; exit 0
+    done
+    # Deadlines and dead workers: the worker enforces its own deadlines; the
+    # guard does it too, so that a hung or dead worker can't keep the machine
+    # on a network nobody confirmed, even if that network has internet.
+    run=$(active_run)
+    if [ -n "$run" ]; then
+      st=$(run_state "$run") t=$(now)
+      sby=$(info_get "$run" SETUP_BY) cby=$(info_get "$run" CONFIRM_BY) rby=$(info_get "$run" RETURN_BY)
+      case $st in
+        joining)
+          # Decided from the published state alone: until "online" (with its
+          # deadlines) is published, the setup deadline holds, and a check
+          # interrupted halfway is simply repeated by the next one.
+          if ! systemctl is-active -q $UNIT; then
+            guard_return "$run" "the join worker stopped before getting online"; exit 0
+          elif [ -n "$sby" ] && [ "$t" -ge $((sby + GRACE)) ]; then
+            guard_return "$run" "not online within $((SETUP_SEC / 60)) min of starting (join or portal stalled)"; exit 0
+          fi ;;
+        online)
+          if ! systemctl is-active -q $UNIT; then
+            if settled "$run"; then
+              log "guard: the worker of $run stopped without a result"
+              publish "$run" "ended: the join worker stopped without recording a result (guard)"
+            else
+              decide "$run" expired
+              guard_return "$run" "the join worker stopped before the run was settled"; exit 0
+            fi
+          elif [ -n "$cby" ] && [ "$(decision "$run")" != kept ] && [ "$t" -ge $((cby + GRACE)) ]; then
+            if decide "$run" expired || [ "$(decision "$run")" = expired ]; then
+              guard_return "$run" "not confirmed by its deadline"; exit 0
+            fi
+          elif [ -n "$rby" ] && [ "$t" -ge $((rby + GRACE)) ]; then
+            guard_return "$run" "test time over"; exit 0
+          fi ;;
+      esac
+    fi
+    cur=$(current)
+    if [ "$cur" = "$FB_UUID" ] || online; then rm -f "$GUARD_STATE"; exit 0; fi
+    n=$(( $(cat "$GUARD_STATE" 2>/dev/null || echo 0) + 1 )); echo $n > "$GUARD_STATE"
+    # wifi-join running: it handles failures itself; step in only after ~8 min offline.
+    # wifi-join gone: step in after ~4 min.
+    limit=4; systemctl is-active -q $UNIT || limit=2
+    log "offline on '${cur:+$(name_of "$cur")}' ($n/$limit)"
+    if [ "$n" -ge $limit ]; then
+      log "going back to '$FALLBACK'"
+      systemctl stop $UNIT 2>/dev/null
+      [ "$(current)" = "$FB_UUID" ] || to_fallback
+      rm -f "$GUARD_STATE"
+    fi
+    exit 0 ;;
+esac
+
+# ---- first call: check, prepare, start ourselves detached and return ---------
+if [ -z "${HA_DETACHED:-}" ]; then
+  case "$1" in -*) usage ;; esac
+  SSID=$1; shift
+  parse_opts "$@"
+  # The password is typed before taking the lock: a guard check skips its
+  # round while the lock is held, so an unanswered prompt must not hold it.
+  # Everything below (checks, policy, profile) happens under the lock.
+  if [ "$PSK" = - ]; then
+    [ -t 0 ] || die "--psk - needs a terminal to type the password (with ssh, use ssh -t)"
+    read -r -s -p "Wi-Fi password for '$SSID': " PSK; echo
+    [ -n "$PSK" ] || die "empty password"
+  fi
+  exec 9>"$STATE_DIR/lock"; flock -n 9 || die "another wifi-join command is running; try again in a moment"
+  preflight_or_die
+  if same_text "$(prop "$FB_UUID" 802-11-wireless.ssid)" "$SSID" || [ "$SSID" = "$FALLBACK" ]; then
+    die "'$SSID' is the fallback network; use: sudo wifi-join --fallback"
+  fi
+  # The target profile: one Wi-Fi profile named after the SSID, for that SSID.
+  T=$(uuids_named "$SSID")
+  case $(printf '%s\n' "$T" | grep -c .) in
+    0) ;;
+    1) [ "$(prop "$T" connection.type)" = 802-11-wireless ] || die "a non-Wi-Fi profile is already called '$SSID'"
+       same_text "$(prop "$T" 802-11-wireless.ssid)" "$SSID" \
+         || die "the profile called '$SSID' is for SSID '$(prop "$T" 802-11-wireless.ssid)'; rename or delete it (nmcli con delete uuid $T)"
+       ifn=$(prop "$T" connection.interface-name)
+       [ -z "$ifn" ] || [ "$ifn" = "$IFACE" ] || die "the profile '$SSID' is bound to interface '$ifn', not $IFACE" ;;
+    *) die "several profiles are called '$SSID'; delete the extra ones (nmcli -f NAME,UUID con show)" ;;
+  esac
+  ensure_default || die "could not apply the autoconnect policy (see above), so not leaving the fallback"
+  if ! nmcli -t -f SSID dev wifi list ifname "$IFACE" --rescan no 2>/dev/null \
+       | grep -qxF -- "$(prop "$FB_UUID" 802-11-wireless.ssid)"; then
+    echo "warning: '$FALLBACK' is not in NetworkManager's scan list (the list can be stale). If this"
+    echo "         join fails while the hotspot is really away, the machine stays offline until it is"
+    echo "         back in range (it then reconnects by itself)."
+  fi
+  # Created now, before detaching: nothing switches yet, and the password never
+  # reaches the unit's command line or a log. Manual only, never autoconnect,
+  # fixed MAC (portals remember the MAC they let in).
+  if [ -z "$T" ]; then
+    echo "creating profile '$SSID' (autoconnect off)"
+    sec=(); [ "$PSK_SET" = 1 ] && sec=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$PSK")
+    nmcli con add type wifi ifname "$IFACE" con-name "$SSID" ssid "$SSID" ${sec[@]+"${sec[@]}"} \
+      connection.autoconnect no connection.autoconnect-priority -100 \
+      802-11-wireless.cloned-mac-address "$CLONED_MAC" >/dev/null || die "could not create the profile"
+    T=$(uuids_named "$SSID"); [ "$(printf '%s\n' "$T" | grep -c .)" = 1 ] || die "could not find the new profile"
+  else
+    nmcli con modify uuid "$T" connection.autoconnect no connection.autoconnect-priority -100 || die "could not update the profile"
+    if [ "$PSK_SET" = 1 ]; then
+      echo "updating the saved password of '$SSID'"
+      nmcli con modify uuid "$T" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$PSK" || die "could not set the password"
+    fi
+  fi
+  PSK=""
+  start_guard || die "the guard timer did not start, so not leaving the fallback (journalctl -u $GUARD)"
+  rm -f "$GUARD_STATE"
+
+  RUN=$(date +%Y%m%d-%H%M%S)-$(printf '%s' "$SSID" | tr -c 'A-Za-z0-9_-' _)
+  i=1; base=$RUN; while [ -e "$LOG_DIR/$RUN" ]; do i=$((i + 1)); RUN=$base-$i; done
+  mkdir -m 755 "$LOG_DIR/$RUN" || die "cannot create $LOG_DIR/$RUN"
+  # Portal details go through a root-only, per-run file, not a command line.
+  ( umask 077; printf '%q ' "$T" "$ROOM" "$CODE" "$NAME" "$LAST" "$EMAIL" "$TEST" "$CONFIRM" "$ALLOW_MKT" \
+      > "$STATE_DIR/request-$RUN" )
+  publish "$RUN" joining
+  echo "RUN $RUN"
+  if systemctl is-active -q $UNIT; then
+    # Stopping the current join switches to the fallback first, which can cut
+    # this very SSH session: carry on regardless and keep output in the log.
+    echo "stopping the running join first; this session may drop. Progress: wifi-join --status $RUN"
+    trap '' HUP PIPE
+    exec >>"$LOG_DIR/$RUN/join.log" 2>&1
+    log "handing over from the previous join"
+    systemctl stop $UNIT
+  fi
+  systemctl reset-failed $UNIT 2>/dev/null
+  # the setup deadline exists before the worker can switch networks
+  info_set "$RUN" "T=$T" "TEST=$TEST" "CONFIRM=$CONFIRM" "SETUP_BY=$(( $(now) + SETUP_SEC ))"
+  # A return still pending stays pending (and the guard keeps retrying it)
+  # until the new worker has started and taken it over. This command holds the
+  # lock until it exits, so no guard check sees the "active" pointer change.
+  if ! systemd-run --quiet --unit=$UNIT --collect -p TimeoutStopSec=4min \
+       -E HA_DETACHED=1 -E HA_CONFIG="$CONFIG" -E HA_RUN="$RUN" "$(readlink -f "$0")" "$SSID"; then
+    rm -f "$STATE_DIR/request-$RUN"
+    publish "$RUN" "ended: failed: the join worker could not be started (systemd-run); nothing was switched"
+    die "systemd-run failed; nothing was switched"
+  fi
+  echo "$RUN" > "$STATE_DIR/active"
+  echo "started in the background; an SSH session over Wi-Fi will drop while it switches."
+  echo "If the join or portal login fails it returns to '$FALLBACK' within a few minutes."
+  [ -n "$CONFIRM" ] && echo "Provisional: within $CONFIRM min of getting online, confirm over SSH with: sudo wifi-join --confirm $RUN"
+  echo "Check later with: wifi-join --status $RUN"
+  exit 0
+fi
+
+# ---- detached part -----------------------------------------------------------
+SSID=$1 RUN=${HA_RUN:-}
+valid_run "$RUN" || { echo "wifi-join: missing or unknown run '$RUN'" >&2; exit 1; }
+exec >>"$LOG_DIR/$RUN/join.log" 2>&1
+REQ=$STATE_DIR/request-$RUN
+[ -f "$REQ" ] || { log "RESULT: failed: request file missing"; publish "$RUN" "ended: failed: request file missing"; exit 1; }
+eval "set -- $(cat "$REQ")"; rm -f "$REQ"
+T=$1 ROOM=$2 CODE=$3 NAME=$4 LAST=$5 EMAIL=$6 TEST=$7 CONFIRM=$8 ALLOW_MKT=$9
+SETUP_BY=$(info_get "$RUN" SETUP_BY)
+
+STAY=0 RESULT=""
+back() {
+  if [ $STAY = 0 ]; then
+    log "back to the fallback network"
+    [ "$(current)" = "$FB_UUID" ] || to_fallback
+    finish_return "$RUN" "${RESULT:-failed}" ""
+  else publish "$RUN" "ended: ${RESULT:-ended}"; fi
+  log "RESULT: $(run_state "$RUN")"
+}
+trap 'back' EXIT
+trap 'log "stopped"; RESULT=${RESULT:-stopped}; exit 0' TERM INT
+# The same checks as before queuing, immediately before leaving: the fallback
+# may have changed in between.
+if ! preflight; then
+  for l in "${PF[@]}"; do case $l in error*) log "fallback check failed: ${l#*	}" ;; esac; done
+  STAY=1; RESULT="refused: the fallback failed its checks just before leaving (see the log); nothing was switched"; exit 1
+fi
+ensure_default || { log "autoconnect policy failed: not leaving"; STAY=1; RESULT="refused: autoconnect policy"; exit 1; }
+if [ -z "$SETUP_BY" ] || [ "$(now)" -ge "$SETUP_BY" ]; then
+  STAY=1; RESULT="refused: started after its setup deadline; nothing was switched"; exit 1
+fi
+# From here on, this worker's exit returns to the fallback, so a return the
+# guard was still retrying becomes this run's job. Under the lock: a guard
+# check in the middle of a retry (200 s at most) finishes first.
+exec 9>"$STATE_DIR/lock"
+if ! flock -w 300 9; then STAY=1; RESULT="refused: another wifi-join command kept the lock; nothing was switched"; exit 1; fi
+for r in $(returning_runs); do
+  log "taking over the pending return of run $r"
+  publish "$r" "ended: $(info_get "$r" RETURN_REASON); superseded by run $RUN, which returns to the fallback when it ends"
+done
+exec 9>&-
+
+log "joining '$SSID' (run $RUN)"
+timeout 20 nmcli dev wifi rescan ifname "$IFACE" 2>/dev/null; sleep 4
+ok=0; for _ in 1 2 3; do nmcli -w $ACT_WAIT con up uuid "$T" ifname "$IFACE" && { ok=1; break; }; sleep 5; done
+[ $ok = 1 ] || { RESULT="could not join '$SSID' (wrong password? out of range? see the nmcli errors above)"; log "$RESULT"; exit 1; }
+sleep 6
+ip -4 -br addr show "$IFACE"
+
+portal() {
+  # Runs as the unprivileged user, who writes its own screenshots. Personal
+  # details travel in the environment, which other users cannot read.
+  ( cd / || exit 1
+    export HA_ROOM="$ROOM" HA_CODE="$CODE" HA_NAME="$NAME" HA_LAST_NAME="$LAST" HA_EMAIL="$EMAIL" \
+           HA_CHECK_URL="$CHECK_URL" HA_IFACE="$IFACE" HA_BROWSER="$BROWSER" HA_SANDBOX="$BROWSER_SANDBOX" \
+           HA_ALLOW_MARKETING="$ALLOW_MKT" PLAYWRIGHT_BROWSERS_PATH="$LIB_DIR/browsers"
+    timeout 240 runuser -u "$PORTAL_USER" -- "$PY" "$LOGIN" --profile "$PORTAL_PROFILE" --out "$RUNS_DIR/$RUN" )
+}
+
+if online; then
+  log "no portal: already online"
+else
+  log "captive portal: running headless login (screenshots: $RUNS_DIR/$RUN)"
+  portal || { RESULT="portal login failed (see $RUNS_DIR/$RUN)"; log "$RESULT"; exit 1; }
+fi
+online || { RESULT="still offline after the portal"; log "$RESULT"; exit 1; }
+# "online" only within the setup deadline (the guard acts from 1 minute after
+# it). Deadlines are recorded before "online" is published, so the guard
+# enforces the setup deadline until both exist.
+[ "$(now)" -lt "$SETUP_BY" ] || { RESULT="not online within $((SETUP_SEC / 60)) min of starting"; log "$RESULT"; exit 1; }
+t0=$(now) cby="" rby=""
+[ -n "$CONFIRM" ] && cby=$((t0 + CONFIRM * 60))
+[ -n "$TEST" ] && rby=$((t0 + TEST * 60))
+info_set "$RUN" "CONFIRM_BY=$cby" "RETURN_BY=$rby"
+publish "$RUN" online
+RESULT="online on '$SSID'"
+log "ONLINE on '$SSID'"
+# Diagnostic only, after the deadlines exist, and bounded: the management address
+if command -v tailscale >/dev/null; then
+  log "tailscale: $(timeout 10 tailscale ip -4 2>/dev/null | head -1 || true)"
+fi
+
+if [ -n "$CONFIRM" ]; then
+  log "provisional: waiting up to $CONFIRM min for 'sudo wifi-join --confirm $RUN' over SSH"
+  until [ "$(decision "$RUN")" = kept ]; do
+    [ "$(decision "$RUN")" = expired ] && { RESULT="not confirmed in time (expired)"; log "$RESULT"; exit 1; }
+    if [ "$(now)" -ge "$cby" ] && decide "$RUN" expired; then
+      RESULT="not confirmed within $CONFIRM min (online, but nobody reached the machine over SSH)"; log "$RESULT"; exit 1
+    fi
+    if [ -n "$rby" ] && [ "$(now)" -ge "$rby" ]; then RESULT="$RESULT; not confirmed; test mode ended"; exit 0; fi
+    sleep 5
+  done
+  log "confirmed over SSH"; RESULT="online on '$SSID', confirmed over SSH"
+fi
+
+if [ -n "$TEST" ]; then
+  log "test mode: staying until $(date -d "@$rby" '+%T' 2>/dev/null || echo "$TEST min after getting online"), then back to the fallback"
+  left=$((rby - $(now))); [ "$left" -gt 0 ] && sleep "$left"
+  RESULT="$RESULT; test mode ended"; exit 0
+fi
+
+# watch: if the connection dies, retry the portal once, then go back to the fallback
+fails=0
+while sleep 30; do
+  cur=$(current) || { log "could not read the active profile; checking again"; continue; }
+  if [ "$cur" != "$T" ]; then
+    log "no longer on '$SSID' (now: '${cur:+$(name_of "$cur")}')"
+    [ "$cur" = "$FB_UUID" ] && { STAY=1; RESULT="left '$SSID'; NetworkManager is on the fallback"; }
+    exit 0
+  fi
+  if online; then fails=0; continue; fi
+  fails=$((fails + 1)); log "offline check $fails"
+  if [ $fails = 3 ]; then log "re-running portal login"; portal && { fails=0; continue; }; fi
+  [ $fails -ge 5 ] && { RESULT="gave up on '$SSID' after it went offline"; log "$RESULT"; exit 1; }
+done

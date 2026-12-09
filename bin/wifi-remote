@@ -1,0 +1,133 @@
+#!/bin/bash
+# wifi-remote: drive wifi-join on a headless machine from your laptop over SSH,
+# and report what actually happened to the run you asked for.
+#
+#   wifi-remote join SSID [--room N] [--code X] [--name X] [--last-name X] [--email X]
+#                         [--psk -] [--test MIN] [--allow-marketing] [--no-confirm]
+#   wifi-remote fallback   # put the machine back on its fallback network (alias: phone)
+#   wifi-remote status     # current network, profiles, guard timer, last run
+#   wifi-remote check      # read-only health check on the machine
+#
+# join is provisional by default: wifi-join goes back to the fallback unless
+# this script reaches the machine again over SSH, on the new network, and
+# confirms within CONFIRM_MIN minutes. --no-confirm skips that (the guard then
+# only checks internet access, not whether you can still reach the machine).
+#
+# Exit status of join: 0 joined and reachable over SSH; 1 the join failed or
+# ended (the message says where the machine is); 3 the result could not be
+# verified before WAIT_MIN ran out. fallback: 0 on the fallback; 5 on it, but
+# its autoconnect policy could not be restored; 3 not verified.
+#
+# Settings: ~/.config/headless-anywhere/remote.conf (see examples/remote.conf.example)
+#   HOST=destination   anything ssh accepts, ideally an alias for an address that
+#                      does not change between networks (e.g. a Tailscale name)
+#   WAIT_MIN=20        how long to wait for the result, in minutes (0-240; 0 = check once)
+#   CONFIRM_MIN=10     how long the machine waits for the confirmation (1-120)
+# $HA_REMOTE_HOST overrides HOST. Polling uses ssh in batch mode, through your
+# ssh configuration (ProxyJump included), so it needs key-based login. sudo on
+# the machine may ask for your password: it is typed into ssh's terminal.
+set -u
+export LC_ALL=C.UTF-8; unset LANGUAGE   # parsed output stays untranslated
+CONF=${HA_REMOTE_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/headless-anywhere/remote.conf}
+HOST=${HA_REMOTE_HOST:-} WAIT_MIN=20 CONFIRM_MIN=10
+
+# KEY=value lines only; the file is not executed. Quotes and "  # comments" are removed.
+conf() { sed -n "s/^[[:space:]]*$1=//p" "$CONF" 2>/dev/null | tail -1 \
+         | sed "s/[[:space:]]#.*//; s/[[:space:]]*\$//; s/^\"\(.*\)\"\$/\1/; s/^'\(.*\)'\$/\1/"; }
+# whole minutes, read as decimal (08 is 8), within min..max
+num() {  # name value min max
+  case $2 in ''|*[!0-9]*) echo "wifi-remote: $1 in $CONF must be a whole number of minutes, not '$2'" >&2; exit 2 ;; esac
+  local d=${2#"${2%%[!0]*}"}       # without leading zeros; bounded before arithmetic
+  [ ${#d} -le 5 ] && [ $((10#${d:-0})) -ge "$3" ] && [ $((10#${d:-0})) -le "$4" ] \
+    || { echo "wifi-remote: $1 in $CONF must be between $3 and $4, not '$2'" >&2; exit 2; }
+  echo $((10#${d:-0}))
+}
+if [ -r "$CONF" ]; then
+  [ -n "$HOST" ] || HOST=$(conf HOST)
+  v=$(conf WAIT_MIN); [ -z "$v" ] || WAIT_MIN=$(num WAIT_MIN "$v" 0 240) || exit 2
+  v=$(conf CONFIRM_MIN); [ -z "$v" ] || CONFIRM_MIN=$(num CONFIRM_MIN "$v" 1 120) || exit 2
+fi
+
+usage() { sed -n 5,9p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ -n "$HOST" ] || { echo "no host: put HOST=your-machine in $CONF (see examples/remote.conf.example)" >&2; exit 2; }
+case $HOST in -*|*[[:space:]]*) echo "wifi-remote: HOST '$HOST' in $CONF is not a valid ssh destination" >&2; exit 2 ;; esac
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/wifi-remote.XXXXXX") || exit 1
+trap 'ssh -o ControlPath="$TMP/cm" -O exit "$HOST" >/dev/null 2>&1; rm -rf "$TMP"' EXIT
+SSH=(ssh -o ControlMaster=auto -o ControlPath="$TMP/cm" -o ControlPersist=60 -o ConnectTimeout=15
+     -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+TTY=(); [ -t 0 ] && TTY=(-t)   # a terminal for sudo's password prompt and --psk -
+
+rsh() { "${SSH[@]}" "$HOST" "$@"; }
+rsudo() { "${SSH[@]}" ${TTY[@]+"${TTY[@]}"} "$HOST" "sudo $*"; }
+# authenticated, non-interactive check through the same ssh configuration
+poll() { "${SSH[@]}" -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$@" 2>/dev/null; }
+drop() { ssh -o ControlPath="$TMP/cm" -O exit "$HOST" >/dev/null 2>&1; }   # forget a dead session
+quote() { local out="" a; for a in "$@"; do out+=" $(printf '%q' "$a")"; done; echo "$out"; }
+say() { echo "wifi-remote: $*"; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  join)
+    [ $# -ge 1 ] || usage
+    args=("$@") confirm=1
+    for i in "${!args[@]}"; do [ "${args[$i]}" = --no-confirm ] && { unset 'args[i]'; confirm=0; }; done
+    [ $confirm = 1 ] && args+=(--confirm-within "$CONFIRM_MIN")
+    # The session dies when the machine switches; ServerAlive ends it.
+    rsudo wifi-join "$(quote "${args[@]}")" 2>&1 | tee "$TMP/out"
+    rc=${PIPESTATUS[0]}
+    run=$(sed -n 's/^RUN \([A-Za-z0-9_-]*\).*/\1/p' "$TMP/out" | tail -1)
+    if [ -z "$run" ]; then
+      [ "$rc" = 255 ] && { say "could not reach $HOST, or lost it before the join started"; exit 3; }
+      exit "$rc"                    # wifi-join refused; it said why
+    fi
+    drop
+    say "waiting up to $WAIT_MIN min for the result of run $run..."
+    end=$((SECONDS + WAIT_MIN * 60)) last=""
+    while :; do
+      st=$(poll wifi-join --result "$run"); prc=$?
+      [ -n "$st" ] && [ "$st" != "$last" ] && { say "$st"; last=$st; }
+      case $prc in
+        0)  if [ $confirm = 0 ]; then say "joined and reachable over SSH"; rsh wifi-join --status; exit 0; fi
+            if rsudo wifi-join --confirm "$run"; then
+              say "joined and confirmed over SSH; it stays on this network"; exit 0
+            fi ;;
+        3)  if poll wifi-join --on-fallback; then say "the join did not stick; the machine is back on its fallback network"
+            else say "the join ended; the machine is not on its fallback network yet (NetworkManager keeps trying it)"; fi
+            exit 1 ;;
+      esac
+      [ $SECONDS -ge $end ] && break
+      sleep 10
+    done
+    case $last in
+      returning:*) say "run $run is still going back to the fallback: another network holds the Wi-Fi, and the guard keeps retrying (every 2 min)." ;;
+      *) say "could not verify run $run within $WAIT_MIN min (the machine is unreachable over SSH)."
+         [ $confirm = 1 ] && say "Unconfirmed, it goes back to its fallback $CONFIRM_MIN min after getting online." ;;
+    esac
+    say "Check that the hotspot is on and near the machine, then: wifi-remote status"
+    exit 3 ;;
+  fallback|phone)
+    rsudo wifi-join --fallback; rc=$?
+    case $rc in
+      0) say "on the fallback network"; exit 0 ;;
+      5) say "on the fallback network, but its autoconnect policy could not be restored (see above)"; exit 5 ;;
+      255) ;;                       # the session dropped while switching: find out
+      *) say "wifi-join --fallback failed (exit $rc); see above"; exit "$rc" ;;
+    esac
+    drop
+    say "waiting up to $WAIT_MIN min for $HOST..."
+    end=$((SECONDS + WAIT_MIN * 60))
+    while :; do
+      poll wifi-join --on-fallback && { say "on the fallback network"; exit 0; }
+      [ $SECONDS -ge $end ] && break
+      sleep 10
+    done
+    say "could not verify within $WAIT_MIN min that $HOST is on its fallback network."
+    say "Check that the hotspot is on and near the machine."
+    exit 3 ;;
+  status)
+    rsh wifi-join --status ;;
+  check)
+    rsh wifi-join --check ;;
+  *) usage ;;
+esac

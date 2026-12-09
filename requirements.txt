@@ -1,0 +1,4 @@
+# Installed by install.sh into /usr/local/lib/headless-anywhere/venv.
+# Playwright drives the browser; with BROWSER=chrome (or a path) it downloads
+# no browser of its own (install.sh sets PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1).
+playwright>=1.40,<2

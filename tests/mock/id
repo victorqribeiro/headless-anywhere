@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake id: claims root for "id -u" (wifi-join's root check); real id otherwise.
+[ "$*" = -u ] && { echo "${MOCK_UID:-0}"; exit 0; }; exec /usr/bin/id "$@"

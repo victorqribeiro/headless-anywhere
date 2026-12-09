@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake chown (tests run unprivileged).
+exit 0

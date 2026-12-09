@@ -1,0 +1,43 @@
+# /etc/headless-anywhere/config — read by wifi-join (as root).
+# It is sourced as a shell file, so it must be owned by root and not writable
+# by anyone else (wifi-join refuses to run otherwise). install.sh writes it.
+
+# NetworkManager profile name (not necessarily the SSID) of the network the
+# machine must always be able to fall back to, usually your phone's hotspot.
+# List profiles with: nmcli -f NAME,TYPE con show
+FALLBACK="My Phone Hotspot"
+
+# Unprivileged user that runs the headless browser for captive portals. A
+# dedicated user without SSH keys or sudo rights is safer (see README, Security).
+# Its portal profile is ~PORTAL_USER/.config/headless-anywhere/portal.json.
+PORTAL_USER="alice"
+
+# Wi-Fi interface. Leave empty to use the only Wi-Fi interface NetworkManager
+# manages; set it if there is more than one (nmcli -f DEVICE,TYPE,STATE dev).
+WIFI_IFACE=""
+
+# Browser for captive portals: "chrome" (Google Chrome, installed system-wide),
+# "bundled" (Chromium downloaded by Playwright at install time; untested), or an
+# absolute path to a Chromium-based browser such as /usr/bin/chromium (untested).
+BROWSER="chrome"
+
+# Chromium's sandbox, on by default. If `wifi-join --check` reports that the
+# browser cannot start because of the sandbox (some systems restrict the user
+# namespaces it needs), "no" turns it off: the portal pages then run with only
+# the portal user's own permissions as a barrier.
+# BROWSER_SANDBOX="yes"
+
+# URL that answers HTTP 204 only when the internet is really reachable. It is
+# fetched over the Wi-Fi interface, without following redirects.
+# CHECK_URL="http://connectivitycheck.gstatic.com/generate_204"
+
+# MAC address used on networks joined by wifi-join: "permanent" (the card's
+# real MAC; tested, and portals that remember a MAC keep you logged in) or
+# "stable" (a per-network address NetworkManager derives; untested here).
+# CLONED_MAC="permanent"
+
+# Run logs (root only): LOG_DIR/<run>/join.log. Default: /var/log/headless-anywhere
+# LOG_DIR=""
+# Portal screenshots and HTML, written by PORTAL_USER: RUNS_DIR/<run>/.
+# Default: ~PORTAL_USER/.local/state/headless-anywhere/runs
+# RUNS_DIR=""

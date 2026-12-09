@@ -1,0 +1,11 @@
+# OPTIONAL: lets one user run wifi-join with sudo without a password, so
+# wifi-remote never needs a terminal for sudo (join, fallback and confirm).
+# Install it with visudo only:
+#   sudo visudo -f /etc/sudoers.d/headless-anywhere
+# Replace alice with your user. Anyone who can log in as that user can then
+# switch the machine's Wi-Fi, create Wi-Fi profiles and keep a provisional
+# join, but nothing else as root. It relies on sudo's default env_reset:
+# do not add SETENV or env_keep for this rule (wifi-join reads HA_CONFIG and
+# HA_DETACHED from its environment). Root's logs, the config and the run state
+# live in root-owned directories, so this rule gives no way to write them.
+alice ALL=(root) NOPASSWD: /usr/local/sbin/wifi-join

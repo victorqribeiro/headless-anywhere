@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake curl for the connectivity check: 204 unless the active profile is in $MOCK/offline.
+cur=$(cat "$MOCK/current" 2>/dev/null)
+if [ -n "$cur" ] && ! grep -qxF -- "$cur" "$MOCK/offline" 2>/dev/null; then printf 204; else printf 000; fi

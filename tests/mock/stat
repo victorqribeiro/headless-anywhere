@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake stat: reports uid 0 as the owner of files (the config ownership check).
+[ "$1 $2" = "-c %u" ] && { echo "${MOCK_STAT_UID:-0}"; exit 0; }; exec /usr/bin/stat "$@"

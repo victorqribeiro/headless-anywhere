@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Fake nmcli for tests: keeps NetworkManager state in files under $MOCK.
+
+$MOCK/profiles/<name>.json  one profile (dict of settings)
+$MOCK/current               name of the profile active on the Wi-Fi interface
+$MOCK/scan                  SSIDs in range, one per line
+$MOCK/fail_up               profile names whose activation fails, one per line
+$MOCK/fail_modify           profile names whose changes fail, one per line
+$MOCK/fail_down             a number N: the next N deactivations fail
+$MOCK/fail_devshow          a number N: the next N `dev show` queries fail
+$MOCK/fail_list             if present, the policy's listing (UUID,TYPE,AUTOCONNECT) fails;
+                            holding a number N, the next N listings succeed first
+$MOCK/devstate              GENERAL.STATE of the Wi-Fi device (default: from `current`)
+$MOCK_NM_RUNNING            output of `nmcli -t -f RUNNING general` (default: running)
+Every call is appended to $MOCK/nmcli.log, and its LC_ALL to $MOCK/nmcli.locale.
+"""
+import json, os, pathlib, sys, uuid
+
+M = pathlib.Path(os.environ["MOCK"])
+P = M / "profiles"
+IFACE = "wlan0"
+args = sys.argv[1:]
+with open(M / "nmcli.log", "a") as f:
+    f.write(" ".join(args) + "\n")
+with open(M / "nmcli.locale", "a") as f:
+    f.write(os.environ.get("LC_ALL", "") + "\n")
+
+
+def profiles():
+    return {p.stem: json.loads(p.read_text()) for p in sorted(P.glob("*.json"))}
+
+
+def save(name, d):
+    (P / f"{name}.json").write_text(json.dumps(d))
+
+
+def find(a):
+    """a = ["uuid", X] or [X]: X is a name or a UUID."""
+    key = a[1] if a[0] in ("uuid", "id") else a[0]
+    for n, d in profiles().items():
+        if (a[0] == "uuid" and d["connection.uuid"] == key) or \
+           (a[0] != "uuid" and key in (n, d["connection.uuid"])):
+            return n, d
+    sys.exit(f"Error: {key} - no such connection profile.")
+
+
+def rest(a):
+    return a[2:] if a[0] in ("uuid", "id") else a[1:]
+
+
+def current():
+    c = M / "current"
+    return c.read_text().strip() if c.exists() else ""
+
+
+def lines(name):
+    f = M / name
+    return f.read_text().split("\n") if f.exists() else []
+
+
+def esc(v):  # terse mode escapes ':' and '\' in multi-field output
+    return str(v).replace("\\", "\\\\").replace(":", "\\:")
+
+
+ALIASES = {"NAME": "connection.id", "UUID": "connection.uuid", "TYPE": "connection.type",
+           "AUTOCONNECT": "connection.autoconnect",
+           "AUTOCONNECT-PRIORITY": "connection.autoconnect-priority"}
+SHORT = {"wifi-sec.key-mgmt": "802-11-wireless-security.key-mgmt",
+         "wifi-sec.psk": "802-11-wireless-security.psk", "ssid": "802-11-wireless.ssid"}
+
+mode, fields = None, None
+while args and args[0].startswith("-") and args[0] not in ("--active", "--rescan"):
+    a = args.pop(0)
+    if a == "-t":
+        mode = "t"
+    elif a == "-g":
+        mode, fields = "g", args.pop(0).split(",")
+    elif a == "-f":
+        fields = args.pop(0).split(",")
+    elif a == "-w":
+        args.pop(0)
+
+
+def out(vals):
+    print(":".join(esc(v) for v in vals) if len(vals) > 1 else str(vals[0]))
+
+
+if args[:1] == ["general"]:
+    print(os.environ.get("MOCK_NM_RUNNING", "running"))
+elif args[:3] == ["dev", "wifi", "rescan"]:
+    pass
+elif args[:2] == ["dev", "show"]:
+    fq = M / "fail_devshow"
+    if fq.exists() and int(fq.read_text() or 0) > 0:
+        fq.write_text(str(int(fq.read_text()) - 1))
+        sys.exit("Error: NetworkManager is not responding")
+    cur = current()
+    st = (M / "devstate").read_text().strip() if (M / "devstate").exists() else \
+        ("100 (connected)" if cur else "30 (disconnected)")
+    vals = {"GENERAL.STATE": st,
+            "GENERAL.CONNECTION": cur,
+            "GENERAL.CON-UUID": profiles()[cur]["connection.uuid"] if cur else ""}
+    for k in fields:
+        print(vals[k])
+elif args[:3] == ["dev", "wifi", "list"]:
+    for s in lines("scan"):
+        if s:
+            print(s)
+elif args[:1] == ["dev"]:
+    st = "unmanaged" if (M / "devstate").exists() and "unmanaged" in (M / "devstate").read_text() else "connected"
+    rows = [(IFACE, "wifi", st), ("p2p-dev-wlan0", "wifi-p2p", "disconnected"), ("eth0", "ethernet", "unavailable")]
+    for r in rows:
+        out([dict(zip(("DEVICE", "TYPE", "STATE"), r))[k] for k in fields])
+elif args[:2] == ["con", "show"] and len(args) == 2:
+    fl = M / "fail_list"
+    if fl.exists() and fields == ["UUID", "TYPE", "AUTOCONNECT"]:
+        left = int(fl.read_text().strip() or 0)
+        if left > 0:
+            fl.write_text(str(left - 1))
+        else:
+            sys.exit("Error: Could not get the list of connections")
+    for n, d in profiles().items():
+        out([d[ALIASES.get(k, k)] for k in fields])
+elif args[:2] == ["con", "show"]:
+    n, d = find(args[2:])
+    for k in fields:
+        print(d.get(k, ""))
+elif args[:2] == ["con", "modify"]:
+    n, d = find(args[2:])
+    if n in lines("fail_modify"):
+        sys.exit("Error: Failed to modify connection: permission denied")
+    kv = rest(args[2:])
+    for k, v in zip(kv[0::2], kv[1::2]):
+        d[SHORT.get(k, k)] = v
+    save(n, d)
+elif args[:2] == ["con", "add"]:
+    kv = args[2:]
+    d = {"connection.uuid": str(uuid.uuid4()), "connection.autoconnect": "yes",
+         "connection.autoconnect-priority": "0", "connection.autoconnect-retries": "-1",
+         "connection.permissions": "", "802-11-wireless-security.psk-flags": "0"}
+    for k, v in zip(kv[0::2], kv[1::2]):
+        k = {"type": "connection.type", "con-name": "connection.id", "ifname": "connection.interface-name"}.get(k, SHORT.get(k, k))
+        d[k] = {"wifi": "802-11-wireless"}.get(v, v) if k == "connection.type" else v
+    save(d["connection.id"], d)
+elif args[:2] == ["con", "up"]:
+    n, d = find(args[2:])
+    if n in lines("fail_up") or d.get("802-11-wireless.ssid") not in lines("scan"):
+        sys.exit("Error: Connection activation failed")
+    (M / "current").write_text(n)
+    print("Connection successfully activated")
+elif args[:2] == ["con", "down"]:
+    n, d = find(args[2:])
+    fd = M / "fail_down"
+    if fd.exists() and int(fd.read_text() or 0) > 0:
+        fd.write_text(str(int(fd.read_text()) - 1))
+        sys.exit("Error: Connection deactivation failed")
+    if current() == n:
+        (M / "current").write_text("")
+    print("Connection successfully deactivated")
+else:
+    sys.exit(f"mock nmcli: unhandled {args}")

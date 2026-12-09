@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake tailscale: keeps the tests away from the real daemon.
+case "$1" in ip) echo 100.64.0.1 ;; esac
+exit 0

@@ -1,0 +1,8 @@
+#!/bin/bash
+# Fake ssh for tests/test_wifi_remote.sh. Records each call's arguments in
+# $MOCK/ssh.log. If $MOCK/handler exists it runs with the whole argument
+# string as $1 and decides output and exit status; else exits $MOCK/ssh_rc.
+for a in "$@"; do [ "$a" = -O ] && exit 0; done
+echo "$*" >> "$MOCK/ssh.log"
+[ -x "$MOCK/handler" ] && exec "$MOCK/handler" "$*"
+exit "$(cat "$MOCK/ssh_rc" 2>/dev/null || echo 0)"

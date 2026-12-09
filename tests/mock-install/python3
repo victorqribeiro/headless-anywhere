@@ -1,0 +1,18 @@
+#!/bin/bash
+# Fake python3 for tests/test_install.sh: "python3 -m venv DIR" makes a fake
+# venv whose python fakes pip, Playwright and the browser smoke test
+# ($MOCK/pip_rc, $MOCK/smoke_rc). Anything else runs the real python3.
+if [ "${1:-}" = -m ] && [ "${2:-}" = venv ]; then
+  mkdir -p "$3/bin" || exit 1
+  cat > "$3/bin/python" <<'PY'
+#!/bin/bash
+echo "$*" >> "$MOCK/venv-python.log"
+case "$*" in
+  "-m pip"*) exit "$(cat "$MOCK/pip_rc" 2>/dev/null || echo 0)" ;;
+  *--smoke*) echo "browser 1.0"; exit "$(cat "$MOCK/smoke_rc" 2>/dev/null || echo 0)" ;;
+esac
+exit 0
+PY
+  chmod 755 "$3/bin/python"; exit 0
+fi
+exec /usr/bin/python3 "$@"

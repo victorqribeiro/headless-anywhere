@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake sleep: returns at once so tests run fast.
+exit 0

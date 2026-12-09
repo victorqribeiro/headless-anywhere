@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake systemctl: a unit is "active" while $MOCK/units/<unit> exists.
+echo "$*" >> "$MOCK/systemctl.log"
+case "$1" in
+  is-active) [ "$2" = -q ] && shift; [ -e "$MOCK/units/$2" ] ;;
+  is-system-running) cat "$MOCK/sysstate" 2>/dev/null || echo running ;;
+  stop) shift; for u in "$@"; do rm -f "$MOCK/units/$u"; done ;;
+  status) [ -e "$MOCK/units/$2" ] && echo "* $2.service - fake" ;;
+  *) true ;;
+esac

@@ -1,0 +1,15 @@
+# ~/.config/headless-anywhere/remote.conf — read by wifi-remote on your laptop.
+# Only these KEY=value settings are read; the file is not executed.
+
+# SSH destination of the headless machine: anything ssh accepts, ideally an
+# alias from ~/.ssh/config that points at an address that does not change when
+# the machine changes networks (for example its Tailscale name or IP). Polling
+# uses ssh in batch mode, so the alias needs key-based login.
+HOST=my-headless-box
+
+# How long to wait for the result of a join or fallback, in minutes.
+WAIT_MIN=20
+
+# How long the machine waits for wifi-remote to confirm a join over SSH
+# before it goes back to its fallback, in minutes (counted from when it got online).
+CONFIRM_MIN=10

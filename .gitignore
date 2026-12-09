@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Local, personal configuration: never commit these
+portal.json
+remote.conf
+*.local
+
+# Run output: screenshots and HTML of captive portals contain personal data
+runs/
+*.log
+*.png
+!docs/**/*.png
+
+# Test scratch output
+tests/out/
+
+# Editors and OS
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# Internal review notes
+review-*.md

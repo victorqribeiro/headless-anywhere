@@ -1,0 +1,7 @@
+#!/bin/bash
+# Fake systemd-run: records the command line and marks the unit active.
+# A unit listed in $MOCK/fail_run fails to start.
+echo "$*" >> "$MOCK/systemd-run.log"
+for a in "$@"; do case $a in --unit=*) u=${a#--unit=}; case "$*" in *--on-active*) u=$u.timer ;; esac
+  grep -qxF -- "$u" "$MOCK/fail_run" 2>/dev/null && { echo "Failed to start transient unit $u" >&2; exit 1; }
+  touch "$MOCK/units/$u" ;; esac; done

@@ -12,7 +12,7 @@ Every statement of history is tagged with its source:
 
 All dates are in December 2026. Times are given only where the order of events matters; they are approximate and in the machine's local clock.
 
-Personal identifiers have been left out on purpose: names, e-mail, room numbers, IP and MAC addresses, account names, and hotel names and cities. The hotels are described by their network equipment and portal vendors. The phone model is kept because it explains the hotspot's defaults.
+Personal identifiers have been left out on purpose: names, e-mail, room numbers, IP and MAC addresses, account names, and hotel names and cities. The hotels are described by their network equipment and portal vendors. The hotspot's radio settings are retained for technical context.
 
 ---
 
@@ -24,7 +24,7 @@ Personal identifiers have been left out on purpose: names, e-mail, room numbers,
 - [D, notes 2026-12-05] The machine is an AMD Ryzen AI MAX+ 395 ("Strix Halo") with a Radeon 8060S integrated GPU and 128 GB of LPDDR5X-8000 shared between CPU and GPU. It is meant as a large-language-model server (llama.cpp, models of 60+ GB) and later also ran an image-generation UI. It has a MediaTek MT7925 Wi-Fi 7 card (`mt7925e`) and a 2.5 GbE port that was unplugged during the whole period.
 - [D, notes 2026-12-05] The OS was installed on 2026-12-05 from the author's own customized Ubuntu 26.04 ISO, built for another laptop. Root and `/home` are LUKS2-encrypted, and root unlocks automatically through clevis and the TPM2 (PCR 7).
 - [R] The phone's Wi-Fi hotspot became the predictable network for SSH from the laptop.
-- [D, notes 2026-12-05] On the first documented day, the machine was on Wi-Fi to the phone hotspot: an Android phone, a Xiaomi POCO X4 Pro 5G, broadcasting on 2.4 GHz, channel 1, 20 MHz, with a link rate of about 150–260 Mbit/s. It was reachable over **Tailscale**: the laptop was added to the tailnet that morning, and the machine was already in it. The notes recorded "2.4 GHz Wi-Fi to a phone" as a limitation: "downloading 100 GB models over this takes hours".
+- [D, notes 2026-12-05] On the first documented day, the machine was on Wi-Fi to the phone hotspot: an Android phone broadcasting on 2.4 GHz, channel 1, 20 MHz, with a link rate of about 150–260 Mbit/s. It was reachable over **Tailscale**: the laptop was added to the tailnet that morning, and the machine was already in it. The notes recorded "2.4 GHz Wi-Fi to a phone" as a limitation: "downloading 100 GB models over this takes hours".
 - [I] Two needs pulled in opposite directions. Reachability needs a network that is always the same (the hotspot). Bulk downloads need a network that is fast and not metered (the hotel). The tool exists to move between them safely.
 
 - [R] During the borrowed-monitor setup, the author made the hotspot the default connection, enabled SSH with password login (so the machine could be reached even from a device without the key), and set up Tailscale.
@@ -216,7 +216,7 @@ Changes after the third review, which found two ways a run could still escape th
 - **Inputs and platforms.** Durations are bounded in length before arithmetic (a 20-digit value used to wrap around to 1). All scripts run with `LC_ALL=C.UTF-8`, because they parse `nmcli` output that NetworkManager translates; C.UTF-8 rather than C, so that non-ASCII SSIDs are printed as they are. The guard timer asks for 5-second accuracy instead of systemd's default of one minute.
 - **Quick start:** apply the policy before the reboot test and check that `--enforce --dry-run` prints nothing; keep a monitor and keyboard before unplugging Ethernet.
 
-**First field test of this repository** (EVO-X3, December 8, 2026, at the author's request, supervised over Tailscale; the README has the details and the version). The installer, the browser check, the portal dry runs and three real joins to a hotel network without a portal worked: a timed confirmed join that went back by itself (the switch took 9 s), an unconfirmed provisional join that went back after its deadline, and a confirmed join that stayed. The phone also stopped broadcasting the hotspot for almost two hours; the machine waited offline and NetworkManager reconnected it by itself when it came back. One finding: NetworkManager's scan list on the machine was stale (only the connected network) until a full scan as root, so the "fallback in range" line is now worded as a hint. The original scripts' `wifi-join` was backed up on the machine before the new one replaced it (same path and unit names).
+**First field test of this repository** (EVO-X3, December 8, 2026, at the author's request, supervised over Tailscale; the [guide](GUIDE.md#field-test-of-this-repository-evo-x3-dec-8-2026) has the details and the version). The installer, the browser check, the portal dry runs and three real joins to a hotel network without a portal worked: a timed confirmed join that went back by itself (the switch took 9 s), an unconfirmed provisional join that went back after its deadline, and a confirmed join that stayed. The phone also stopped broadcasting the hotspot for almost two hours; the machine waited offline and NetworkManager reconnected it by itself when it came back. One finding: NetworkManager's scan list on the machine was stale (only the connected network) until a full scan as root, so the "fallback in range" line is now worded as a hint. The original scripts' `wifi-join` was backed up on the machine before the new one replaced it (same path and unit names).
 
 Changes after the fourth review, which found four more ways to lose a pending return or apply an unaccepted change, with the mocks:
 
@@ -233,11 +233,11 @@ Changes after the fifth review, which read the field test as support for a super
 - **The installer's final policy check counts its own failure.** It looked only at whether `wifi-join --enforce --dry-run` printed something, so a check that failed (NetworkManager not answering) printed nothing and looked like success. It now needs the check to succeed and to list no change. `ensure_default` writes its errors to stderr, so `--dry-run`'s output is only the list of changes.
 - **The README's coverage lists follow the field test:** `--test`, provisional joins settled by a live worker, one install and the preflight are no longer listed as untested, and the field tests still to run say which come first.
 
-Still open: **running all of this on real hardware** and measuring recovery times, including the cases the second, third and fourth reviews added (README, "Field tests still to run"). The mocks show the scripts' decisions, not NetworkManager's or systemd's real behaviour. The guard acts only at its own checks, every 2 minutes and not before 6 minutes after the first join, so a deadline can be overrun by that much when the worker is dead or hung; a guard check that is still retrying a return delays the next one.
+Still open: **running all of this on real hardware** and measuring recovery times, including the cases the second, third and fourth reviews added ([guide: field tests still to run](GUIDE.md#field-tests-still-to-run)). The mocks show the scripts' decisions, not NetworkManager's or systemd's real behaviour. The guard acts only at its own checks, every 2 minutes and not before 6 minutes after the first join, so a deadline can be overrun by that much when the worker is dead or hung; a guard check that is still retrying a return delays the next one.
 
 ## 9. Potential future improvements
 
-- **Measured timings** from the field tests, published in the README in place of the code limits.
+- **Measured timings** from the field tests, published in the guide in place of the code limits.
 - **Second Wi-Fi adapter mode:** keep the hotspot on one radio and the hotel network on another, so switches never drop the control path.
 - **Automatic re-join after reboot** of the last good network, guarded by the same fallback logic. This is deliberately not done today, to keep the boot path trivial.
 - **Network-specific notes:** remember which options a given SSID needed (room, surname) so a re-join needs none.

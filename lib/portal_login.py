@@ -311,8 +311,14 @@ def load_profile(path, args):
 def launch(pw, headed):
     choice = os.environ.get("HA_BROWSER") or "chrome"
     sandbox = (os.environ.get("HA_SANDBOX") or "yes") != "no"
+    # Portals intercept plain HTTP, so the start page must load over HTTP.
+    # HttpsUpgrades: no automatic HTTPS upgrade. HttpsFirstBalancedMode*: Chrome
+    # 159 turns on HTTPS-First "balanced" mode by default, and with upgrades off
+    # it blocks every HTTP page (net::ERR_BLOCKED_BY_CLIENT in headless).
     opts = dict(headless=not headed, chromium_sandbox=sandbox,
-                args=["--no-first-run", "--disable-features=HttpsUpgrades"])
+                args=["--no-first-run",
+                      "--disable-features=HttpsUpgrades,HttpsFirstBalancedMode,"
+                      "HttpsFirstBalancedModeAutoEnable"])
     if choice == "chrome":
         opts["channel"] = "chrome"
     elif choice.startswith("/"):

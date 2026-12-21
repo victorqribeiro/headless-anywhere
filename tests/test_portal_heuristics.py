@@ -112,6 +112,14 @@ class Fields(unittest.TestCase):
         self.assertEqual(pl.value_for(field("mobile number", "tel"), PROFILE), "555")
         self.assertIsNone(pl.value_for(field("favourite colour"), PROFILE))
 
+    def test_guest_pass_and_key(self):
+        # EconoLodge's self-guest-pass portal: <input id="key" placeholder="guest pass here">
+        self.assertEqual(pl.value_for(field("key | guest pass here"), PROFILE), "VOUCHER1")
+        self.assertEqual(pl.value_for(field("wifi passkey"), PROFILE), "VOUCHER1")
+        self.assertEqual(pl.value_for(field("network key"), PROFILE), "VOUCHER1")
+        for h in ("bypass reason", "keyword search", "compass"):
+            self.assertIsNone(pl.value_for(field(h), PROFILE), h)
+
     def test_last_name_falls_back_to_name(self):
         self.assertEqual(pl.value_for(field("surname"), {"name": "Ann Example"}), "Ann Example")
 

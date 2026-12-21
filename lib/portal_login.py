@@ -131,7 +131,9 @@ def value_for(field, prof):
         return prof.get("last_name") or prof.get("name")
     if re.search(r"first|given|nombre|prenom|vorname", h):
         return prof.get("first_name") or prof.get("name")
-    if re.search(r"access.?code|voucher|passcode|pin\b|code|password|senha", h) or t == "password":
+    # "guest pass", "Wi-Fi key", "passkey": EconoLodge's box is id=key, "guest pass here"
+    if re.search(r"access.?code|voucher|passcode|pass.?key|\bpass\b|\bkey\b|pin\b|code|password|senha",
+                 h) or t == "password":
         return prof.get("code")
     if re.search(r"zip|postal|cep\b", h):
         return prof.get("zip")

@@ -351,7 +351,7 @@ A shell file read by `wifi-join` as root. It must be owned by root and not writa
 
 ### `portal.json` (machine, portal user)
 
-Your details for portal forms, all optional: `email`, `name`, `first_name`, `last_name`, `phone`, `zip`. Per-stay values such as the room number or a voucher code are better passed on the command line. Command-line values override the file. Keep it mode 0600. **Don't put real passwords here** (see [Security considerations](#security-considerations)).
+Your details for portal forms, all optional: `email`, `name`, `first_name`, `last_name`, `phone`, `zip`, `cpf` (Brazilian portals), and `choices`: a list of answers to pick on "which are you?" screens, such as `["I'm Brazilian", "Sou brasileiro"]` ("Guest" is picked without it; other answers are never guessed). Per-stay values such as the room number or a voucher code are better passed on the command line. Command-line values override the file. Keep it mode 0600. **Don't put real passwords here** (see [Security considerations](#security-considerations)).
 
 ### `~/.config/headless-anywhere/remote.conf` (laptop)
 

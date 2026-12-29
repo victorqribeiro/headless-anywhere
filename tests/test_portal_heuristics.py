@@ -88,6 +88,32 @@ class Buttons(unittest.TestCase):
         self.assertIsNone(self.pick([btn("Learn more about our hotel")]))
 
 
+def answer(text, ctx=""):
+    return dict(btn(text, ctx=ctx, tag="button"), radio=True)
+
+
+class Choices(unittest.TestCase):
+    # uAll-hosted hotel portal: two screens of <button role=radio> before the form
+    NATIONALITY = [answer("\U0001f1e7\U0001f1f7 I'm Brazilian"), answer("\U0001f30e I'm a foreigner")]
+
+    def test_nationality_only_from_profile(self):
+        self.assertEqual(pl.score_buttons(self.NATIONALITY), [])
+        s = pl.score_buttons(self.NATIONALITY, choices=["i'm brazilian"])
+        self.assertEqual([b["text"] for _, b in s], [self.NATIONALITY[0]["text"]])
+
+    def test_guest_profile(self):
+        for t in ("Guest", "H\u00f3spede"):
+            s = pl.score_buttons([answer("Employee"), answer("Visitor"), answer(t)])
+            self.assertEqual([b["text"] for _, b in s], [t])
+
+    def test_answer_before_submit(self):
+        btns = [btn("Connect", tag="button", submit=True, in_form=True), answer("Guest")]
+        self.assertEqual(pl.score_buttons(btns)[0][1]["text"], "Guest")
+
+    def test_never_answers_marketing(self):
+        self.assertEqual(pl.score_buttons([answer("Yes", ctx=MARKETING_CTX)], choices=["yes"]), [])
+
+
 def field(hint, type_="text"):
     return {"idx": "0", "type": type_, "checked": False, "value": "", "hint": hint}
 
@@ -111,6 +137,11 @@ class Fields(unittest.TestCase):
         self.assertEqual(pl.value_for(field("número da habitación | habitacion"), PROFILE), "101")
         self.assertEqual(pl.value_for(field("mobile number", "tel"), PROFILE), "555")
         self.assertIsNone(pl.value_for(field("favourite colour"), PROFILE))
+
+    def test_cpf(self):
+        f = field("cpf | cpf | 000.000.000-00")
+        self.assertEqual(pl.value_for(f, {"cpf": "1"}), "1")
+        self.assertEqual(pl.unfilled([f], PROFILE), ["cpf | cpf | 000.000.000-00"])
 
     def test_guest_pass_and_key(self):
         # EconoLodge's self-guest-pass portal: <input id="key" placeholder="guest pass here">

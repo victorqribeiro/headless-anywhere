@@ -46,6 +46,8 @@ OPT_OUT = re.compile(r"newsletter|marketing|promo|offers|subscribe|news|updates|
                      r"third[- ]part|advertis", re.I)
 YES = re.compile(r"yes|sim|s[ií]|oui|ja", re.I)
 NO = re.compile(r"no|n[aã]o|non|nein|no,? thanks?", re.I)
+# "Select your profile" screens: the answer of someone staying at the hotel.
+GUEST = re.compile(r"\bguest\b|\bh[oó]spede\b|\bhu[eé]sped\b", re.I)
 
 # Describes every visible form control in a frame, with a "hint" string made
 # of its attributes and label text.
@@ -54,8 +56,14 @@ DESCRIBE_JS = r"""
   const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const out = [];
-  document.querySelectorAll('input, textarea, select').forEach((e, i) => {
-    const t = (e.type || e.tagName).toLowerCase();
+  document.querySelectorAll('input, textarea, select, button[role=checkbox]').forEach((e, i) => {
+    // a styled <button role=checkbox> (Radix and similar) works like a checkbox
+    const custom = e.tagName === 'BUTTON';
+    const t = custom ? 'checkbox' : (e.type || e.tagName).toLowerCase();
+    // ...and the hidden native input that mirrors it is not a control
+    const prev = e.previousElementSibling;
+    if (!custom && e.getAttribute('aria-hidden') === 'true' && prev &&
+        ['checkbox', 'radio'].includes(prev.getAttribute('role'))) return;
     if (['hidden', 'submit', 'button', 'image', 'reset', 'file'].includes(t)) return;
     // custom checkboxes often hide the real input; accept those if a label is visible
     const lab = [...(e.labels || [])].map(l => l.innerText).join(' ');
@@ -63,7 +71,8 @@ DESCRIBE_JS = r"""
     if (!vis(e) && !((t === 'checkbox' || t === 'radio') && labVis)) return;
     e.setAttribute('data-wp-idx', String(i));
     const near = (e.closest('label, div, p, li, td') || {}).innerText || '';
-    out.push({idx: String(i), type: t, checked: !!e.checked, value: e.value || '',
+    out.push({idx: String(i), type: t,
+      checked: custom ? e.getAttribute('aria-checked') === 'true' : !!e.checked, value: e.value || '',
       hint: [e.name, e.id, e.placeholder, e.getAttribute('aria-label'),
              e.getAttribute('autocomplete'), e.title, lab, near.slice(0, 160)]
              .filter(Boolean).join(' | ').toLowerCase()});
@@ -72,21 +81,26 @@ DESCRIBE_JS = r"""
 }
 """
 
+# Is this checkbox (native, or a <button role=checkbox>) ticked?
+CHECKED_JS = "e => e.tagName === 'INPUT' ? e.checked : e.getAttribute('aria-checked') === 'true'"
+
 BUTTONS_JS = r"""
 () => {
   const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const out = [];
-  document.querySelectorAll('button, input[type=submit], input[type=button], input[type=image], a, [role=button]')
+  document.querySelectorAll('button, input[type=submit], input[type=button], input[type=image], a, [role=button], [role=radio]')
     .forEach((e, i) => {
-      if (!vis(e) || e.disabled) return;
+      if (!vis(e) || e.disabled || e.getAttribute('role') === 'checkbox') return;
+      const radio = e.getAttribute('role') === 'radio';
+      if (radio && (e.tagName === 'INPUT' || e.getAttribute('aria-checked') === 'true')) return;
       e.setAttribute('data-wp-btn', String(i));
       // text of the nearest block holding more than the button: tells what a Yes/No answers
       const own = (e.innerText || '').length;
       let c = e;
       for (let k = 0; k < 6 && c.parentElement; k++) {
         c = c.parentElement; if ((c.innerText || '').length > own + 30) break; }
-      out.push({idx: String(i), tag: e.tagName.toLowerCase(),
+      out.push({idx: String(i), tag: e.tagName.toLowerCase(), radio,
         submit: e.type === 'submit' || e.type === 'image', inForm: !!e.closest('form'),
         modal: !!(e.getAttribute('data-bs-toggle') || e.getAttribute('data-toggle')),
         cls: (e.className && e.className.baseVal === undefined ? e.className : '').toLowerCase(),
@@ -125,6 +139,8 @@ def value_for(field, prof):
     h, t = field["hint"], field["type"]
     if t == "email" or re.search(r"e-?mail", h):
         return prof.get("email")
+    if re.search(r"\bcpf\b", h):
+        return prof.get("cpf")
     if re.search(r"room|habitaci|quarto|zimmer|chambre", h):
         return prof.get("room")
     if re.search(r"last|surname|family|apellido|sobrenome|nachname", h):
@@ -142,6 +158,13 @@ def value_for(field, prof):
     if re.search(r"name|nome", h):
         return prof.get("name")
     return None
+
+
+def unfilled(fields, prof):
+    """Hints of empty text fields the profile has no value for (for the log)."""
+    return [f["hint"][:60] for f in fields
+            if f["type"] not in ("checkbox", "radio") and not f["type"].startswith("select")
+            and not f["value"] and not value_for(f, prof)]
 
 
 def field_actions(fields, prof):
@@ -192,6 +215,8 @@ def fill_frame(frame, prof, log):
         return []
     done = []
     hints = {f["idx"]: f["hint"][:60] for f in fields}
+    for h in unfilled(fields, prof):
+        log(f"   no value for field {h!r}")
     for action, idx, detail in field_actions(fields, prof):
         loc = frame.locator(f'[data-wp-idx="{idx}"]')
         try:
@@ -208,8 +233,8 @@ def fill_frame(frame, prof, log):
                 except Exception:
                     # a zero-size input behind a styled label cannot be clicked
                     # by coordinates; a DOM click still toggles it
-                    loc.evaluate("(e, want) => { if (e.checked !== want) e.click(); }", want)
-            if loc.evaluate("e => e.checked") != want:   # report what happened, not what was tried
+                    loc.evaluate("(e, want) => { if ((" + CHECKED_JS + ")(e) !== want) e.click(); }", want)
+            if loc.evaluate(CHECKED_JS) != want:   # report what happened, not what was tried
                 raise RuntimeError("the box did not change")
             done.append((action, hints[idx]))
         except Exception as e:   # the field's description, never the value typed
@@ -217,7 +242,18 @@ def fill_frame(frame, prof, log):
     return done
 
 
-def score_buttons(btns, skip=(), allow_marketing_yes=False):
+def choice_wanted(b, choices=()):
+    """Is this answer of a "which are you?" screen one to pick?
+
+    choices: texts from the profile's "choices", matched as whole words, any
+    case. Without a match only "Guest" is picked: anything else (nationality,
+    say) is not guessed.
+    """
+    return bool(GUEST.search(b["text"]) or any(
+        re.search(r"(?<!\w)" + re.escape(c) + r"(?!\w)", b["text"], re.I) for c in choices if c))
+
+
+def score_buttons(btns, skip=(), allow_marketing_yes=False, choices=()):
     """Score button descriptors (from BUTTONS_JS); return [(score, button)], best first.
 
     A "Yes" to a marketing question is never a candidate unless
@@ -234,6 +270,10 @@ def score_buttons(btns, skip=(), allow_marketing_yes=False):
         if b["modal"] or t.endswith("?"):
             continue
         if t and BAD_BTN.search(t) and not re.search(r"connect|get online|go online", t, re.I):
+            continue
+        if b.get("radio"):                    # an answer, not a button: before any submit
+            if choice_wanted(b, choices) and not OPT_OUT.search(b["ctx"]):
+                scored.append((30, b))
             continue
         s = 0
         marketing_q = bool(OPT_OUT.search(b["ctx"]))
@@ -261,7 +301,7 @@ def score_buttons(btns, skip=(), allow_marketing_yes=False):
     return scored
 
 
-def choose_button(frames_btns, skip=(), allow_marketing_yes=False):
+def choose_button(frames_btns, skip=(), allow_marketing_yes=False, choices=()):
     """Pick the button to click among all frames: [(frame, buttons)] -> (frame, button).
 
     Returns (None, None) when nothing fits, and ("stop", None) when the only way
@@ -269,7 +309,7 @@ def choose_button(frames_btns, skip=(), allow_marketing_yes=False):
     """
     best = None
     for fr, btns in frames_btns:
-        sc = score_buttons(btns, skip, allow_marketing_yes)
+        sc = score_buttons(btns, skip, allow_marketing_yes, choices)
         if sc and (best is None or sc[0][0] > best[0]):
             best = (sc[0][0], fr, sc[0][1])
     if best:
@@ -453,7 +493,8 @@ def main():
                 return 3
             if still:
                 log(f"   WARNING: a marketing opt-in is still ticked ({still[0]!r}); submitting (allowed)")
-            fr, b = choose_button(frames_btns, skip, allow_mkt and marketing_no >= 2)
+            fr, b = choose_button(frames_btns, skip, allow_mkt and marketing_no >= 2,
+                                  prof.get("choices") or ())
             if fr == "stop":
                 log("STOPPED: the portal seems to require agreeing to marketing, which is not allowed. "
                     "Look at the screenshots; to allow it, run wifi-join again with --allow-marketing.")
@@ -472,6 +513,9 @@ def main():
                 except Exception:
                     fr.locator(f'[data-wp-btn="{b["idx"]}"]').click(timeout=5000, force=True)
                 clicked = True
+            answers = [x["text"] for _, bs in frames_btns for x in bs if x["radio"]]
+            if answers and not clicked:
+                log(f"   no known answer among {answers}; add one to \"choices\" in portal.json")
             if not clicked and acted:
                 log("   no button found, pressing Enter")
                 page.keyboard.press("Enter")

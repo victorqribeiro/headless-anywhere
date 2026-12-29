@@ -4,5 +4,7 @@
   "first_name": "",
   "last_name": "",
   "phone": "",
-  "zip": ""
+  "zip": "",
+  "cpf": "",
+  "choices": []
 }
